@@ -1,0 +1,581 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#14161f">
+<title>Daily Shooter</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    background: #14161f; color: #fff;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    touch-action: none; user-select: none; -webkit-user-select: none;
+    -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent;
+    overscroll-behavior: none;
+  }
+  canvas { display: block; position: fixed; inset: 0; width: 100vw; height: 100vh; }
+  #overlay {
+    position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
+    background: rgba(10, 12, 20, 0.78); z-index: 10; padding: 16px; box-sizing: border-box;
+  }
+  #overlay.show { display: flex; }
+  .card {
+    background: #1f2333; border-radius: 18px; padding: 28px 24px; text-align: center;
+    width: 100%; max-width: 340px; box-shadow: 0 10px 40px rgba(0,0,0,.5);
+  }
+  .card h1 { margin: 0 0 6px; font-size: 22px; font-weight: 700; color: #9ef0b4; }
+  .card .time { font-size: 52px; font-weight: 800; font-variant-numeric: tabular-nums; margin: 6px 0; }
+  .card .best { font-size: 16px; color: #b8bdd6; margin-bottom: 22px; min-height: 20px; }
+  .card .best.new { color: #ffd166; font-weight: 700; }
+  .card button {
+    font: inherit; font-size: 20px; font-weight: 700; border: 0; border-radius: 999px;
+    padding: 14px 34px; background: #ffd166; color: #1a1a1a; cursor: pointer;
+  }
+  .card button:active { transform: scale(.96); }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="overlay">
+  <div class="card">
+    <h1>Course complete!</h1>
+    <div class="time" id="finalTime">0.00</div>
+    <div class="best" id="bestLine"></div>
+    <button id="againBtn">Play again</button>
+  </div>
+</div>
+
+<script>
+(() => {
+  "use strict";
+
+  // ---------- Course ----------
+  const WORLD_W = 1400, WORLD_H = 1000;
+  const T = 24; // border thickness
+  const walls = [
+    // border
+    { x: 0, y: 0, w: WORLD_W, h: T },
+    { x: 0, y: WORLD_H - T, w: WORLD_W, h: T },
+    { x: 0, y: 0, w: T, h: WORLD_H },
+    { x: WORLD_W - T, y: 0, w: T, h: WORLD_H },
+    // serpentine dividers
+    { x: 330, y: 0, w: 30, h: 720 },
+    { x: 680, y: 280, w: 30, h: 720 },
+    { x: 1030, y: 0, w: 30, h: 720 },
+    // cover blocks
+    { x: 130, y: 430, w: 120, h: 34 },
+    { x: 470, y: 560, w: 34, h: 120 },
+    { x: 560, y: 820, w: 90, h: 34 },
+    { x: 820, y: 360, w: 110, h: 34 },
+    { x: 860, y: 600, w: 34, h: 110 },
+    { x: 1180, y: 560, w: 34, h: 140 },
+    { x: 1090, y: 330, w: 120, h: 34 },
+  ];
+  const START = { x: 175, y: 120 };
+  const FINISH = { x: 1080, y: 40, w: 280, h: 150 };
+  const TARGET_DEFS = [
+    { x: 260, y: 300 },
+    { x: 90, y: 620 },
+    { x: 280, y: 900 },
+    { x: 520, y: 900, mx: 120, speed: 1.4 },
+    { x: 600, y: 470 },
+    { x: 420, y: 120 },
+    { x: 770, y: 120 },
+    { x: 960, y: 500, my: 120, speed: 1.1 },
+    { x: 800, y: 900 },
+    { x: 1300, y: 820 },
+  ];
+
+  // ---------- Setup ----------
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d");
+  const overlay = document.getElementById("overlay");
+  const finalTimeEl = document.getElementById("finalTime");
+  const bestLineEl = document.getElementById("bestLine");
+  const againBtn = document.getElementById("againBtn");
+
+  let W = 0, H = 0, DPR = 1, zoom = 1;
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2.5);
+    W = window.innerWidth; H = window.innerHeight;
+    canvas.width = Math.round(W * DPR); canvas.height = Math.round(H * DPR);
+    zoom = Math.max(0.55, Math.min(1.4, Math.min(W, H) / 560));
+    layoutControls();
+  }
+  window.addEventListener("resize", resize);
+  window.addEventListener("orientationchange", () => setTimeout(resize, 200));
+
+  const BEST_KEY = "daily-shooter-best";
+  function loadBest() { try { const v = parseFloat(localStorage.getItem(BEST_KEY)); return isFinite(v) ? v : null; } catch (e) { return null; } }
+  function saveBest(v) { try { localStorage.setItem(BEST_KEY, String(v)); } catch (e) {} }
+  let best = loadBest();
+
+  // ---------- State ----------
+  const PLAYER_R = 16, PLAYER_SPEED = 260;
+  const BULLET_SPEED = 950, BULLET_LIFE = 0.75, FIRE_INTERVAL = 0.14;
+  const TARGET_R = 18;
+
+  let player, bullets, targets, particles, state, elapsed, fireCooldown, shake, flashMsg;
+
+  function reset() {
+    player = { x: START.x, y: START.y, angle: Math.PI / 2, vx: 0, vy: 0 };
+    bullets = [];
+    particles = [];
+    targets = TARGET_DEFS.map((d, i) => ({
+      bx: d.x, by: d.y, x: d.x, y: d.y,
+      mx: d.mx || 0, my: d.my || 0, speed: d.speed || 1,
+      phase: i * 1.7, alive: true,
+    }));
+    state = "ready"; // ready -> running -> done
+    elapsed = 0; fireCooldown = 0; shake = 0; flashMsg = null;
+    overlay.classList.remove("show");
+  }
+
+  // ---------- Input ----------
+  const joy = { active: false, id: null, baseX: 0, baseY: 0, homeX: 0, homeY: 0, dx: 0, dy: 0, radius: 60 };
+  const fireBtn = { x: 0, y: 0, r: 46, pressed: false, id: null };
+  const keys = {};
+
+  function layoutControls() {
+    const s = Math.max(0.8, Math.min(1.25, Math.min(W, H) / 420));
+    joy.radius = 58 * s; fireBtn.r = 46 * s;
+    const pad = 28 * s;
+    joy.homeX = pad + joy.radius + 8; joy.homeY = H - pad - joy.radius - 8;
+    if (!joy.active) { joy.baseX = joy.homeX; joy.baseY = joy.homeY; }
+    fireBtn.x = W - pad - fireBtn.r - 14; fireBtn.y = H - pad - fireBtn.r - 18;
+  }
+
+  function onTouchStart(e) {
+    e.preventDefault();
+    for (const t of e.changedTouches) {
+      const x = t.clientX, y = t.clientY;
+      const onFire = Math.hypot(x - fireBtn.x, y - fireBtn.y) < fireBtn.r * 1.6;
+      if (onFire && fireBtn.id === null) {
+        fireBtn.id = t.identifier; fireBtn.pressed = true;
+      } else if (x < W * 0.5 && joy.id === null) {
+        joy.id = t.identifier; joy.active = true;
+        joy.baseX = x; joy.baseY = y; joy.dx = 0; joy.dy = 0;
+      } else if (x >= W * 0.5 && fireBtn.id === null) {
+        // anywhere on the right half also fires
+        fireBtn.id = t.identifier; fireBtn.pressed = true;
+      }
+    }
+  }
+  function onTouchMove(e) {
+    e.preventDefault();
+    for (const t of e.changedTouches) {
+      if (t.identifier === joy.id) {
+        let dx = t.clientX - joy.baseX, dy = t.clientY - joy.baseY;
+        const d = Math.hypot(dx, dy);
+        if (d > joy.radius) { dx = dx / d * joy.radius; dy = dy / d * joy.radius; }
+        joy.dx = dx / joy.radius; joy.dy = dy / joy.radius;
+      }
+    }
+  }
+  function onTouchEnd(e) {
+    e.preventDefault();
+    for (const t of e.changedTouches) {
+      if (t.identifier === joy.id) {
+        joy.id = null; joy.active = false; joy.dx = 0; joy.dy = 0;
+        joy.baseX = joy.homeX; joy.baseY = joy.homeY;
+      }
+      if (t.identifier === fireBtn.id) { fireBtn.id = null; fireBtn.pressed = false; }
+    }
+  }
+  canvas.addEventListener("touchstart", onTouchStart, { passive: false });
+  canvas.addEventListener("touchmove", onTouchMove, { passive: false });
+  canvas.addEventListener("touchend", onTouchEnd, { passive: false });
+  canvas.addEventListener("touchcancel", onTouchEnd, { passive: false });
+
+  // Mouse fallback (desktop testing): drag on left half = joystick, click right half = fire
+  let mouseRole = null;
+  canvas.addEventListener("mousedown", (e) => {
+    if (e.clientX < W * 0.5) {
+      mouseRole = "joy"; joy.active = true; joy.baseX = e.clientX; joy.baseY = e.clientY; joy.dx = joy.dy = 0;
+    } else { mouseRole = "fire"; fireBtn.pressed = true; }
+  });
+  window.addEventListener("mousemove", (e) => {
+    if (mouseRole !== "joy") return;
+    let dx = e.clientX - joy.baseX, dy = e.clientY - joy.baseY;
+    const d = Math.hypot(dx, dy);
+    if (d > joy.radius) { dx = dx / d * joy.radius; dy = dy / d * joy.radius; }
+    joy.dx = dx / joy.radius; joy.dy = dy / joy.radius;
+  });
+  window.addEventListener("mouseup", () => {
+    if (mouseRole === "joy") { joy.active = false; joy.dx = joy.dy = 0; joy.baseX = joy.homeX; joy.baseY = joy.homeY; }
+    if (mouseRole === "fire") fireBtn.pressed = false;
+    mouseRole = null;
+  });
+
+  window.addEventListener("keydown", (e) => {
+    keys[e.code] = true;
+    if (e.code === "Space" || e.code.startsWith("Arrow")) e.preventDefault();
+    if (e.code === "Enter" && state === "done") reset();
+  });
+  window.addEventListener("keyup", (e) => { keys[e.code] = false; });
+
+  againBtn.addEventListener("click", reset);
+  againBtn.addEventListener("touchend", (e) => { e.preventDefault(); reset(); });
+
+  function readMove() {
+    let mx = joy.dx, my = joy.dy;
+    let kx = (keys.KeyD || keys.ArrowRight ? 1 : 0) - (keys.KeyA || keys.ArrowLeft ? 1 : 0);
+    let ky = (keys.KeyS || keys.ArrowDown ? 1 : 0) - (keys.KeyW || keys.ArrowUp ? 1 : 0);
+    if (kx || ky) { const d = Math.hypot(kx, ky); mx = kx / d; my = ky / d; }
+    const mag = Math.hypot(mx, my);
+    if (mag < 0.15) return { x: 0, y: 0 };
+    return { x: mx, y: my };
+  }
+
+  // ---------- Geometry helpers ----------
+  function pointInRect(px, py, r) { return px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h; }
+
+  function resolveCircle(c, rad) {
+    for (const r of walls) {
+      const cx = Math.max(r.x, Math.min(c.x, r.x + r.w));
+      const cy = Math.max(r.y, Math.min(c.y, r.y + r.h));
+      let dx = c.x - cx, dy = c.y - cy;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < rad * rad) {
+        if (d2 > 0.0001) {
+          const d = Math.sqrt(d2);
+          c.x += dx / d * (rad - d); c.y += dy / d * (rad - d);
+        } else {
+          // centre inside rect: push out along shortest axis
+          const left = c.x - r.x, right = r.x + r.w - c.x, top = c.y - r.y, bottom = r.y + r.h - c.y;
+          const m = Math.min(left, right, top, bottom);
+          if (m === left) c.x = r.x - rad; else if (m === right) c.x = r.x + r.w + rad;
+          else if (m === top) c.y = r.y - rad; else c.y = r.y + r.h + rad;
+        }
+      }
+    }
+  }
+
+  function lineOfSight(x1, y1, x2, y2) {
+    const d = Math.hypot(x2 - x1, y2 - y1), steps = Math.ceil(d / 8);
+    for (let i = 1; i < steps; i++) {
+      const t = i / steps, px = x1 + (x2 - x1) * t, py = y1 + (y2 - y1) * t;
+      for (const r of walls) if (pointInRect(px, py, r)) return false;
+    }
+    return true;
+  }
+
+  function angleDiff(a, b) { let d = a - b; while (d > Math.PI) d -= Math.PI * 2; while (d < -Math.PI) d += Math.PI * 2; return d; }
+
+  // Gentle aim assist: snap to a visible target within a cone in front of the player
+  function aimAngle() {
+    let bestT = null, bestScore = Infinity;
+    for (const t of targets) {
+      if (!t.alive) continue;
+      const dx = t.x - player.x, dy = t.y - player.y, dist = Math.hypot(dx, dy);
+      if (dist > 520) continue;
+      const diff = Math.abs(angleDiff(Math.atan2(dy, dx), player.angle));
+      if (diff > 0.5) continue;
+      if (!lineOfSight(player.x, player.y, t.x, t.y)) continue;
+      const score = diff * 300 + dist;
+      if (score < bestScore) { bestScore = score; bestT = t; }
+    }
+    return bestT ? Math.atan2(bestT.y - player.y, bestT.x - player.x) : player.angle;
+  }
+
+  // ---------- Effects ----------
+  function burst(x, y, color, n, speed) {
+    for (let i = 0; i < n; i++) {
+      const a = Math.random() * Math.PI * 2, s = speed * (0.3 + Math.random() * 0.7);
+      particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: 0.4 + Math.random() * 0.4, max: 0.8, color, size: 2 + Math.random() * 3 });
+    }
+  }
+
+  function vibrate(ms) { try { if (navigator.vibrate) navigator.vibrate(ms); } catch (e) {} }
+
+  // ---------- Update ----------
+  function remaining() { return targets.reduce((n, t) => n + (t.alive ? 1 : 0), 0); }
+
+  function update(dt) {
+    const time = performance.now() / 1000;
+
+    // targets bob / patrol
+    for (const t of targets) {
+      if (!t.alive) continue;
+      t.x = t.bx + Math.sin(time * t.speed + t.phase) * t.mx;
+      t.y = t.by + Math.sin(time * t.speed + t.phase) * t.my;
+    }
+
+    if (state === "done") { updateParticles(dt); return; }
+
+    const mv = readMove();
+    if ((mv.x || mv.y) && state === "ready") state = "running";
+    if (state === "running") elapsed += dt;
+
+    const speed = PLAYER_SPEED * Math.min(1, Math.hypot(mv.x, mv.y) * 1.15);
+    const mag = Math.hypot(mv.x, mv.y);
+    if (mag > 0) {
+      player.x += mv.x / mag * speed * dt;
+      player.y += mv.y / mag * speed * dt;
+      const target = Math.atan2(mv.y, mv.x);
+      player.angle += angleDiff(target, player.angle) * Math.min(1, dt * 18);
+    }
+    // sub-step collision for robustness
+    resolveCircle(player, PLAYER_R); resolveCircle(player, PLAYER_R);
+
+    // shooting
+    fireCooldown -= dt;
+    const firing = fireBtn.pressed || keys.Space || keys.KeyJ;
+    if (firing && fireCooldown <= 0) {
+      fireCooldown = FIRE_INTERVAL;
+      const a = aimAngle();
+      const nx = player.x + Math.cos(a) * (PLAYER_R + 6), ny = player.y + Math.sin(a) * (PLAYER_R + 6);
+      bullets.push({ x: nx, y: ny, vx: Math.cos(a) * BULLET_SPEED, vy: Math.sin(a) * BULLET_SPEED, life: BULLET_LIFE });
+      burst(nx, ny, "#ffe08a", 3, 120);
+      if (state === "ready") state = "running";
+    }
+
+    // bullets
+    for (const b of bullets) {
+      const steps = 3;
+      for (let s = 0; s < steps && b.life > 0; s++) {
+        b.x += b.vx * dt / steps; b.y += b.vy * dt / steps;
+        for (const r of walls) if (pointInRect(b.x, b.y, r)) { b.life = 0; burst(b.x, b.y, "#8a93b8", 4, 140); break; }
+        if (b.life <= 0) break;
+        for (const t of targets) {
+          if (t.alive && Math.hypot(b.x - t.x, b.y - t.y) < TARGET_R + 4) {
+            t.alive = false; b.life = 0;
+            burst(t.x, t.y, "#ff5d73", 22, 320); burst(t.x, t.y, "#ffd166", 12, 220);
+            shake = 0.18; vibrate(25);
+            const left = remaining();
+            flashMsg = { text: left === 0 ? "All clear — run to the finish!" : `${left} to go`, t: 1.4 };
+            break;
+          }
+        }
+      }
+      b.life -= dt;
+    }
+    bullets = bullets.filter((b) => b.life > 0);
+
+    updateParticles(dt);
+    if (shake > 0) shake -= dt;
+    if (flashMsg) { flashMsg.t -= dt; if (flashMsg.t <= 0) flashMsg = null; }
+
+    // finish
+    if (state === "running" && remaining() === 0 && pointInRect(player.x, player.y, FINISH)) finish();
+  }
+
+  function updateParticles(dt) {
+    for (const p of particles) { p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= 0.92; p.vy *= 0.92; p.life -= dt; }
+    particles = particles.filter((p) => p.life > 0);
+  }
+
+  function fmt(t) { return t.toFixed(2); }
+
+  function finish() {
+    state = "done";
+    fireBtn.pressed = false; fireBtn.id = null; joy.id = null; joy.active = false; joy.dx = joy.dy = 0;
+    joy.baseX = joy.homeX; joy.baseY = joy.homeY;
+    burst(player.x, player.y, "#9ef0b4", 40, 380);
+    vibrate([30, 40, 60]);
+    let isNew = false;
+    if (best === null || elapsed < best) { best = elapsed; saveBest(best); isNew = true; }
+    finalTimeEl.textContent = fmt(elapsed) + "s";
+    bestLineEl.textContent = isNew ? "New best time!" : `Best: ${fmt(best)}s`;
+    bestLineEl.classList.toggle("new", isNew);
+    setTimeout(() => { if (state === "done") overlay.classList.add("show"); }, 500);
+  }
+
+  // ---------- Render ----------
+  function render() {
+    const time = performance.now() / 1000;
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.fillStyle = "#14161f"; ctx.fillRect(0, 0, W, H);
+
+    // camera
+    let camX = player.x - W / 2 / zoom, camY = player.y - H / 2 / zoom;
+    const viewW = W / zoom, viewH = H / zoom;
+    camX = viewW >= WORLD_W ? (WORLD_W - viewW) / 2 : Math.max(0, Math.min(WORLD_W - viewW, camX));
+    camY = viewH >= WORLD_H ? (WORLD_H - viewH) / 2 : Math.max(0, Math.min(WORLD_H - viewH, camY));
+    let sx = 0, sy = 0;
+    if (shake > 0) { sx = (Math.random() - 0.5) * 8; sy = (Math.random() - 0.5) * 8; }
+
+    ctx.save();
+    ctx.translate(sx, sy);
+    ctx.scale(zoom, zoom);
+    ctx.translate(-camX, -camY);
+
+    // floor
+    ctx.fillStyle = "#1c2030"; ctx.fillRect(0, 0, WORLD_W, WORLD_H);
+    ctx.strokeStyle = "rgba(255,255,255,0.04)"; ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let x = 0; x <= WORLD_W; x += 50) { ctx.moveTo(x, 0); ctx.lineTo(x, WORLD_H); }
+    for (let y = 0; y <= WORLD_H; y += 50) { ctx.moveTo(0, y); ctx.lineTo(WORLD_W, y); }
+    ctx.stroke();
+
+    // start pad
+    ctx.fillStyle = "rgba(120,160,255,0.12)";
+    ctx.fillRect(START.x - 60, START.y - 50, 120, 100);
+    ctx.fillStyle = "rgba(160,190,255,0.5)"; ctx.font = "bold 16px system-ui, sans-serif"; ctx.textAlign = "center";
+    ctx.fillText("START", START.x, START.y - 30);
+
+    // finish zone
+    const open = remaining() === 0;
+    const pulse = 0.5 + 0.5 * Math.sin(time * 5);
+    ctx.fillStyle = open ? `rgba(80,230,140,${0.18 + pulse * 0.17})` : "rgba(255,255,255,0.05)";
+    ctx.fillRect(FINISH.x, FINISH.y, FINISH.w, FINISH.h);
+    // checkers stripe
+    const cs = 15;
+    for (let i = 0; i * cs < FINISH.w; i++) for (let j = 0; j < 2; j++) {
+      ctx.fillStyle = (i + j) % 2 ? (open ? "#e8fff0" : "#555b70") : (open ? "#1c3a2a" : "#2a2e3e");
+      ctx.fillRect(FINISH.x + i * cs, FINISH.y + FINISH.h - (j + 1) * cs, Math.min(cs, FINISH.w - i * cs), cs);
+    }
+    ctx.fillStyle = open ? "#9ef0b4" : "#6b7290"; ctx.font = "bold 22px system-ui, sans-serif";
+    ctx.fillText(open ? "FINISH" : "FINISH — LOCKED", FINISH.x + FINISH.w / 2, FINISH.y + 60);
+
+    // walls
+    for (const r of walls) {
+      ctx.fillStyle = "#3a4160"; ctx.fillRect(r.x, r.y, r.w, r.h);
+      ctx.fillStyle = "#4d5680"; ctx.fillRect(r.x, r.y, r.w, Math.min(5, r.h));
+    }
+
+    // targets
+    for (const t of targets) {
+      if (!t.alive) continue;
+      const bob = Math.sin(time * 3 + t.phase) * 1.5;
+      ctx.save(); ctx.translate(t.x, t.y + bob);
+      ctx.fillStyle = "rgba(0,0,0,0.3)"; ctx.beginPath(); ctx.ellipse(0, TARGET_R + 4 - bob, TARGET_R * 0.9, 5, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#ff5d73"; ctx.beginPath(); ctx.arc(0, 0, TARGET_R, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#fff"; ctx.beginPath(); ctx.arc(0, 0, TARGET_R * 0.66, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#ff5d73"; ctx.beginPath(); ctx.arc(0, 0, TARGET_R * 0.33, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+    }
+
+    // bullets
+    ctx.strokeStyle = "#ffe08a"; ctx.lineWidth = 4; ctx.lineCap = "round";
+    for (const b of bullets) {
+      ctx.beginPath(); ctx.moveTo(b.x, b.y); ctx.lineTo(b.x - b.vx * 0.018, b.y - b.vy * 0.018); ctx.stroke();
+    }
+
+    // particles
+    for (const p of particles) {
+      ctx.globalAlpha = Math.max(0, p.life / p.max);
+      ctx.fillStyle = p.color; ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size);
+    }
+    ctx.globalAlpha = 1;
+
+    // player
+    ctx.save(); ctx.translate(player.x, player.y);
+    ctx.fillStyle = "rgba(0,0,0,0.3)"; ctx.beginPath(); ctx.ellipse(0, PLAYER_R, PLAYER_R, 5, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.rotate(player.angle);
+    ctx.fillStyle = "#2b2f44"; ctx.fillRect(PLAYER_R - 6, -5, 18, 10); // gun
+    ctx.fillStyle = "#5fb3ff"; ctx.beginPath(); ctx.arc(0, 0, PLAYER_R, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#cfe8ff"; ctx.beginPath(); ctx.arc(5, 0, 5, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+
+    // guide arrow to nearest objective
+    drawGuide();
+
+    ctx.restore();
+
+    drawHUD(time);
+    drawControls();
+  }
+
+  function drawGuide() {
+    let tx, ty;
+    if (remaining() === 0) { tx = FINISH.x + FINISH.w / 2; ty = FINISH.y + FINISH.h / 2; }
+    else {
+      let bd = Infinity;
+      for (const t of targets) if (t.alive) { const d = Math.hypot(t.x - player.x, t.y - player.y); if (d < bd) { bd = d; tx = t.x; ty = t.y; } }
+      if (bd < 260) return;
+    }
+    const a = Math.atan2(ty - player.y, tx - player.x);
+    ctx.save(); ctx.translate(player.x + Math.cos(a) * 38, player.y + Math.sin(a) * 38); ctx.rotate(a);
+    ctx.fillStyle = remaining() === 0 ? "rgba(158,240,180,0.8)" : "rgba(255,93,115,0.55)";
+    ctx.beginPath(); ctx.moveTo(8, 0); ctx.lineTo(-5, -6); ctx.lineTo(-5, 6); ctx.closePath(); ctx.fill();
+    ctx.restore();
+  }
+
+  function drawHUD(time) {
+    const top = 14;
+    ctx.textAlign = "center"; ctx.textBaseline = "top";
+    // timer
+    ctx.font = "800 34px system-ui, sans-serif";
+    ctx.fillStyle = state === "running" ? "#fff" : "#b8bdd6";
+    ctx.fillText(fmt(elapsed), W / 2, top);
+    // targets counter
+    ctx.textAlign = "left"; ctx.font = "700 18px system-ui, sans-serif";
+    const left = remaining();
+    ctx.fillStyle = left === 0 ? "#9ef0b4" : "#ff8fa0";
+    ctx.fillText(`◎ ${10 - left}/10`, 16, top + 6);
+    if (best !== null) {
+      ctx.fillStyle = "#b8bdd6"; ctx.font = "600 14px system-ui, sans-serif";
+      ctx.fillText(`Best ${fmt(best)}s`, 16, top + 30);
+    }
+    drawMinimap(top);
+
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    if (state === "ready") {
+      const a = 0.6 + 0.4 * Math.sin(time * 4);
+      ctx.fillStyle = `rgba(255,255,255,${a})`; ctx.font = "700 20px system-ui, sans-serif";
+      ctx.fillText("Move to start the clock", W / 2, H * 0.3);
+      ctx.font = "500 15px system-ui, sans-serif"; ctx.fillStyle = "rgba(200,205,230,0.85)";
+      ctx.fillText("Hit all 10 targets, then reach the finish", W / 2, H * 0.3 + 28);
+    }
+    if (flashMsg) {
+      ctx.globalAlpha = Math.min(1, flashMsg.t * 2);
+      ctx.fillStyle = remaining() === 0 ? "#9ef0b4" : "#ffd166"; ctx.font = `800 ${W < 420 ? 19 : 22}px system-ui, sans-serif`;
+      ctx.fillText(flashMsg.text, W / 2, H * 0.25);
+      ctx.globalAlpha = 1;
+    }
+    ctx.textBaseline = "alphabetic";
+  }
+
+  function drawMinimap(top) {
+    const mw = Math.min(130, W * 0.28), s = mw / WORLD_W, mh = WORLD_H * s;
+    const x0 = W - mw - 12, y0 = top;
+    ctx.fillStyle = "rgba(10,12,20,0.6)"; ctx.fillRect(x0 - 3, y0 - 3, mw + 6, mh + 6);
+    ctx.fillStyle = remaining() === 0 ? "rgba(80,230,140,0.6)" : "rgba(255,255,255,0.15)";
+    ctx.fillRect(x0 + FINISH.x * s, y0 + FINISH.y * s, FINISH.w * s, FINISH.h * s);
+    ctx.fillStyle = "#4d5680";
+    for (const r of walls) ctx.fillRect(x0 + r.x * s, y0 + r.y * s, Math.max(1, r.w * s), Math.max(1, r.h * s));
+    ctx.fillStyle = "#ff5d73";
+    for (const t of targets) if (t.alive) { ctx.beginPath(); ctx.arc(x0 + t.x * s, y0 + t.y * s, 2.2, 0, Math.PI * 2); ctx.fill(); }
+    ctx.fillStyle = "#5fb3ff"; ctx.beginPath(); ctx.arc(x0 + player.x * s, y0 + player.y * s, 3, 0, Math.PI * 2); ctx.fill();
+  }
+
+  function drawControls() {
+    if (state === "done") return;
+    // joystick
+    ctx.fillStyle = "rgba(255,255,255,0.08)"; ctx.strokeStyle = "rgba(255,255,255,0.25)"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(joy.baseX, joy.baseY, joy.radius, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = joy.active ? "rgba(95,179,255,0.75)" : "rgba(255,255,255,0.35)";
+    ctx.beginPath(); ctx.arc(joy.baseX + joy.dx * joy.radius, joy.baseY + joy.dy * joy.radius, joy.radius * 0.45, 0, Math.PI * 2); ctx.fill();
+    // fire button
+    ctx.fillStyle = fireBtn.pressed ? "rgba(255,93,115,0.85)" : "rgba(255,93,115,0.45)";
+    ctx.strokeStyle = "rgba(255,255,255,0.45)";
+    ctx.beginPath(); ctx.arc(fireBtn.x, fireBtn.y, fireBtn.r * (fireBtn.pressed ? 0.93 : 1), 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = "#fff"; ctx.font = `800 ${Math.round(fireBtn.r * 0.36)}px system-ui, sans-serif`;
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText("FIRE", fireBtn.x, fireBtn.y);
+    ctx.textBaseline = "alphabetic";
+  }
+
+  // ---------- Loop ----------
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.033, (now - last) / 1000);
+    last = now;
+    update(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+
+  // read-only handle for debugging in the console
+  window.__game = { get player() { return player; }, get targets() { return targets; }, get state() { return state; } };
+
+  resize();
+  reset();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
